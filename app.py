@@ -17,6 +17,8 @@ from poker.player import Player
 from poker.game import PokerGame, GameState, GameAction
 from poker.ai import AIPlayer
 
+AI_DIFFICULTIES = ["Easy", "Medium", "Hard", "Expert"]
+
 # App configuration
 st.set_page_config(
     page_title="Interactive Poker Game",
@@ -146,8 +148,10 @@ if "pot" not in st.session_state:
     st.session_state.pot = 0
 if "winner" not in st.session_state:
     st.session_state.winner = None
-if "show_confetti" not in st.session_state:
-    st.session_state.show_confetti = False
+if "payouts" not in st.session_state:
+    st.session_state.payouts = {}
+if "settings" not in st.session_state:
+    st.session_state.settings = {"ai_difficulty": "Medium", "starting_chips": 1000}
 if "game_history" not in st.session_state:
     st.session_state.game_history = []
 
@@ -168,24 +172,20 @@ with st.sidebar:
     if selected == "Settings":
         st.header("Game Settings")
         
-        # Theme selector
-        theme = st.selectbox("Theme", ["Dark Mode", "Light Mode"])
-        
-        # AI difficulty
-        ai_difficulty = st.select_slider(
+        settings = st.session_state.settings
+
+        settings["ai_difficulty"] = st.select_slider(
             "AI Difficulty",
-            options=["Beginner", "Intermediate", "Advanced", "Expert"]
+            options=AI_DIFFICULTIES,
+            value=settings["ai_difficulty"],
         )
-        
-        # Starting chips
-        starting_chips = st.number_input("Starting Chips", min_value=100, max_value=10000, value=1000, step=100)
-        
-        # Sound effects toggle
-        sound_effects = st.toggle("Sound Effects", value=True)
-        
-        # Save settings button
-        if st.button("Save Settings"):
-            st.success("Settings saved!")
+
+        settings["starting_chips"] = st.number_input(
+            "Starting Chips", min_value=100, max_value=10000,
+            value=settings["starting_chips"], step=100,
+        )
+
+        st.caption("Settings apply to the next new game.")
 
     elif selected == "History":
         st.header("Game History")
@@ -260,8 +260,8 @@ if selected == "Play":
             "></div>
             """
 
-        rank = card_code[0]
-        suit = card_code[1]
+        rank = card_code[:-1]  # "10" is two characters
+        suit = card_code[-1]
 
         suit_symbol = {'h': '♥', 'd': '♦', 'c': '♣', 's': '♠'}.get(suit, '?')
         color = "red" if suit in ['h', 'd'] else "black"
@@ -325,7 +325,9 @@ if selected == "Play":
         
         with col2:
             num_opponents = st.selectbox("Number of Opponents", [1, 2, 3, 4, 5], index=2)
-            starting_chips = st.number_input("Starting Chips", min_value=100, max_value=10000, value=1000, step=100)
+            settings = st.session_state.settings
+            starting_chips = settings["starting_chips"]
+            st.caption(f"Starting chips: ${starting_chips}  \nAI difficulty: {settings['ai_difficulty']}  \n(change in Settings)")
             
             if st.button("Start New Game", use_container_width=True):
                 # Show loading animation
@@ -335,7 +337,7 @@ if selected == "Play":
                     
                     # Create AI opponents
                     ai_players = [
-                        AIPlayer(f"AI Player {i+1}", starting_chips, difficulty="Medium") 
+                        AIPlayer(f"AI Player {i+1}", starting_chips, difficulty=settings["ai_difficulty"]) 
                         for i in range(num_opponents)
                     ]
                     
@@ -358,7 +360,7 @@ if selected == "Play":
             st.markdown("""
             ### Welcome to Texas Hold'em Poker!
             
-            Start a new game by selecting the number of opponents and your starting chips.
+            Start a new game by selecting the number of opponents. Starting chips and AI difficulty are in Settings.
             
             Each player will be dealt two cards, and you'll play through betting rounds as community cards are revealed.
             The player with the best five-card hand at the showdown wins!
@@ -374,20 +376,21 @@ if selected == "Play":
     else:
         # Game is running - display game state
         game = st.session_state.game
+
+        if game.game_over:
+            champion = max(game.players, key=lambda p: p.chips)
+            st.success(f"Game over. {champion.name} has all the chips.")
+            if st.button("End Game", key="end_game_over"):
+                st.session_state.game = None
+                st.session_state.players = []
+                st.session_state.winner = None
+                st.rerun()
+            st.stop()
         
         # Auto-refresh to simulate game updates - every 3 seconds if it's AI's turn
         if game.current_player and game.current_player.name != "You" and not game.is_hand_complete():
             st_autorefresh(interval=3000, key="ai_refresh")
         
-        # Check if we need to show the winning animation
-        if st.session_state.show_confetti:
-            #st_confetti()
-            if st.session_state.winner:
-                st.success(f"🎉 {st.session_state.winner.name} wins the pot!")
-            else:
-                st.info("The hand is complete. No winner determined.")
-            st.session_state.show_confetti = False
-            
         # Game table container
         st.markdown("<div class='poker-table'>", unsafe_allow_html=True)
         
@@ -402,13 +405,8 @@ if selected == "Play":
             # Update the session state pot
             st.session_state.pot = game.pot
         with col3:
-            if st.button("Fold Hand", key="fold_hand"):
-                # End the current hand
-                if game.human_player and game.human_player in game.active_players:
-                    game.process_action(game.human_player, "fold")
-                    
-                # Update game state
-                game.process_round()
+            if st.button("Fold Hand", key="fold_hand", disabled=game.current_player != game.human_player):
+                game.process_action(game.human_player, "fold")
                 st.rerun()
             
         # Community cards area
@@ -443,7 +441,7 @@ if selected == "Play":
                 # Determine if this player is active
                 is_active = game.current_player == player if hasattr(game, 'current_player') else False
                 is_winner = st.session_state.winner == player if st.session_state.winner else False
-                is_folded = getattr(player, 'is_folded', False)
+                is_folded = player.folded
                 
                 player_class = "player-active" if is_active and not is_folded else ""
                 player_class += " winner" if is_winner else ""
@@ -504,103 +502,40 @@ if selected == "Play":
                     
                     with action_cols[0]:
                         if st.button("Fold", key=f"fold_{i}", use_container_width=True):
-                            # Process action and check if round is complete
-                            if game.process_action(player, "fold"):
-                                # Only move to next round if this completes the current round
-                                if game.is_round_complete() and not game.is_hand_complete():
-                                    with st.spinner("Moving to next round..."):
-                                        game.next_round()
-                                elif game.is_hand_complete():
-                                    # If hand is complete, make sure winners are determined
-                                    game.determine_winners()
+                            if game.process_action(player, GameAction.FOLD):
                                 st.rerun()
                                 
                         if st.button("Check", key=f"check_{i}", disabled=not can_check, use_container_width=True):
-                            if game.process_action(player, "check"):
-                                # Check if the round is complete after this check
-                                if game.is_round_complete() and not game.is_hand_complete():
-                                    with st.spinner("Moving to next round..."):
-                                        next_state = game.next_round()
-                                        st.success(f"Moving to {next_state} round")
+                            if game.process_action(player, GameAction.CHECK):
                                 st.rerun()
                     
                     with action_cols[1]:
                         if st.button(f"Call ${call_amount}", key=f"call_{i}", disabled=not can_call or call_amount <= 0, use_container_width=True):
                             if game.process_action(player, GameAction.CALL):
-                                if game.is_round_complete() and not game.is_hand_complete():
-                                    with st.spinner("Moving to next round..."):
-                                        next_state = game.next_round()
-                                        st.success(f"Moving to {next_state} round")
                                 st.rerun()
                                 
                         if st.button("All In", key=f"all_in_{i}", type="primary", use_container_width=True):
-                            with st.spinner("Going all-in..."):
-                                # Process the all-in action
-                                result = game.process_action(player, GameAction.ALL_IN)
-                                
-                                if result:
-                                    st.success(f"{player.name} is ALL IN with ${player.current_bet}!")
-                                    
-                                    # When player goes all-in, automatically move to showdown if appropriate
-                                    # This happens when we have only one player left who isn't all-in
-                                    if hasattr(game, 'auto_showdown') and game.auto_showdown:
-                                        st.info("No more betting possible - dealing remaining community cards...")
-                                        
-                                        # Show the community cards after a brief delay
-                                        time.sleep(0.5)
-                                        
-                                        # Show cards and determine winner 
-                                        if game.is_hand_complete():
-                                            winners = game.determine_winners()
-                                            if winners:
-                                                if len(winners) == 1:
-                                                    st.session_state.winner = winners[0]
-                                                else:
-                                                    st.session_state.winner = "Tie" 
-                                                    st.session_state.winners = winners
-                                                
-                                                # Distribute the pot    
-                                                game.finalize_hand()
-                            
-                            # Always rerun to update the UI
+                            game.process_action(player, GameAction.ALL_IN)
                             st.rerun()
                     
                     with action_cols[2]:
-                        if can_raise:
-                            min_raise = game.minimum_raise if hasattr(game, 'minimum_raise') else 10
-                            max_raise = player.chips
-                            if min_raise > max_raise:
-                                min_raise = max_raise
-                            
-                            # Calculate a better default raise amount based on pot size and current bet
+                        # "Raise By" is added on top of calling the current bet
+                        max_raise = player.chips - call_amount
+                        if can_raise and max_raise >= 1:
+                            min_raise = min(game.minimum_raise, max_raise)
                             default_raise = min(max(min_raise, int(game.pot * 0.5)), max_raise)
-                            
-                            if max_raise >= min_raise:
-                                raise_amount = st.number_input("Raise By", 
-                                                            min_value=min_raise, 
-                                                            max_value=max_raise,
-                                                            value=default_raise,
-                                                            step=10,
-                                                            key=f"raise_amount_{i}",
-                                                            help="Amount to raise beyond the current bet")
-                                
-                                if st.button("Raise", key=f"raise_{i}", use_container_width=True, disabled=(raise_amount > max_raise)):
-                                    # Process the raise action
-                                    if game.process_action(player, GameAction.RAISE, raise_amount):
-                                        # Update the pot amount in session state
-                                        st.session_state.pot = game.pot
-                                        
-                                        # Check if round complete after raise
-                                        if game.is_round_complete() and not game.is_hand_complete():
-                                            with st.spinner("Moving to next round..."):
-                                                next_state = game.next_round()
-                                                st.success(f"Moving to {next_state} round")
-                                        
-                                        # Small delay to allow state update
-                                        time.sleep(0.2)
-                                        st.rerun()
-                            else:
-                                st.markdown("<small>Cannot raise - insufficient chips</small>", unsafe_allow_html=True)
+                            raise_amount = st.number_input("Raise By",
+                                                           min_value=min_raise,
+                                                           max_value=max_raise,
+                                                           value=default_raise,
+                                                           step=10,
+                                                           key=f"raise_amount_{i}",
+                                                           help="Chips added on top of calling the current bet")
+                            if st.button("Raise", key=f"raise_{i}", use_container_width=True):
+                                if game.process_action(player, GameAction.RAISE, raise_amount):
+                                    st.rerun()
+                        else:
+                            st.markdown("<small>Cannot raise - insufficient chips</small>", unsafe_allow_html=True)
                     
                     st.markdown("</div>", unsafe_allow_html=True)
                 
@@ -609,102 +544,53 @@ if selected == "Play":
         # Process AI actions if it's their turn
         if game.current_player and game.current_player != game.human_player and not game.is_hand_complete():
             with st.spinner(f"{game.current_player.name} is thinking..."):
-                # Small delay to make AI seem more realistic
-                time.sleep(0.3)
-                
-                try:
-                    # Get AI action
-                    action, amount = game.current_player.decide_action(
-                        game.get_game_state() if hasattr(game, 'get_game_state') else {}
-                    )
-                    
-                    # Process the action
-                    result = game.process_action(game.current_player, action, amount)
-                    
-                    # After AI action, check if round is complete
-                    if result and game.is_round_complete() and not game.is_hand_complete():
-                        with st.spinner("🃏 Dealing community cards for next round..."):
-                            # This will reveal the appropriate community cards
-                            next_round = game.next_round()
-                            st.info(f"Moving to {next_round} round")
-                    
-                    # If it's still not the human player's turn, continue processing
-                    if game.current_player and game.current_player != game.human_player and not game.is_hand_complete():
-                        game.process_round()
-                except Exception as e:
-                    st.error(f"Error during AI action: {e}")
-                    import traceback
-                    st.error(traceback.format_exc())
-            
-            # Always rerun to update the UI
+                time.sleep(0.3)  # Small delay to make the AI seem more realistic
+                ai_player = game.current_player
+                action, amount = ai_player.decide_action(game.get_game_state())
+                if not game.process_action(ai_player, action, amount):
+                    # Never stall the hand on an unusable AI decision
+                    game.process_action(ai_player, GameAction.CHECK if game.can_check(ai_player) else GameAction.FOLD)
             st.rerun()
         
         # Check for hand completion
         if game.is_hand_complete():
-            # Only handle hand completion if not already handled
+            # Settle the pot once per hand
             if not st.session_state.winner:
                 with st.spinner("Determining the winner..."):
-                    # Get all winners
                     winners = game.determine_winners()
+                    winning_hand_name = game.winning_hand_name
+                    pot_size = game.pot
+                    payouts = game.finalize_hand()
                     
-                    # Update session state
-                    if winners:
-                        if len(winners) == 1:
-                            st.session_state.winner = winners[0]
-                            st.session_state.winning_hand_name = getattr(winners[0], 'hand_name', 'Unknown Hand')
-                        else:
-                            # Handle multiple winners
-                            st.session_state.winner = "Tie"
-                            st.session_state.winners = winners
-                            st.session_state.winning_hand_name = getattr(game, 'winning_hand_name', 'Unknown Hand')
-                    else:
-                        # Fallback in case no winners were determined
-                        if len(game.active_players) > 0:
-                            st.session_state.winner = game.active_players[0]
-                            st.session_state.winning_hand_name = "Default Win"
+                    st.session_state.pot = pot_size
+                    st.session_state.winners = winners
+                    st.session_state.payouts = payouts
+                    st.session_state.winning_hand_name = winning_hand_name
+                    st.session_state.winner = winners[0] if len(winners) == 1 else "Tie"
                     
-                    # Show confetti animation
-                    st.session_state.show_confetti = bool(winners)
-                    
-                    # Finalize the hand to distribute the pot
-                    game.finalize_hand()
-                    
-                    # Record game history
-                    game_result = "win" if st.session_state.winner == game.human_player else "loss"
-                    game_data = {
+                    # Record game history: a win means a net profit this hand
+                    human = game.human_player
+                    won = payouts.get(human, 0) - human.total_bet if human else 0
+                    st.session_state.game_history.append({
                         "date": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        "result": game_result,
-                        "pot_size": st.session_state.pot,
+                        "result": "win" if won > 0 else "loss",
+                        "pot_size": pot_size,
                         "num_players": len(st.session_state.players),
-                        "winner": st.session_state.winner.name if hasattr(st.session_state.winner, 'name') else "Tie"
-                    }
-                    st.session_state.game_history.append(game_data)
+                        "winner": ", ".join(p.name for p in payouts) or "None",
+                    })
             
-            # Show appropriate winner message
-            if st.session_state.winner == "Tie":
-                winner_names = ", ".join(w.name for w in st.session_state.winners)
-                st.success(f"🏆 It's a tie! Players {winner_names} split the pot of ${st.session_state.pot} with {st.session_state.winning_hand_name}!")
-            elif st.session_state.winner:
-                st.success(f"🏆 {st.session_state.winner.name} wins the pot of ${st.session_state.pot} with {st.session_state.winning_hand_name}!")
-            else:
-                st.info("Hand complete with no winner.")
-
+            # Show who won what (side pots can have different winners)
+            for winner, amount in st.session_state.payouts.items():
+                hand_label = f" with {winner.hand_name}" if winner.hand_name else ""
+                st.success(f"🏆 {winner.name} wins ${amount}{hand_label}!")
+            
             # Next hand button
-            if st.button("Next Hand", type="primary", key="next_hand_button", use_container_width=True):
-                with st.spinner("🎲 Dealing new hand..."):
-                    # Reset session state
-                    st.session_state.winner = None
-                    if "winners" in st.session_state:
-                        del st.session_state.winners
-                    st.session_state.show_confetti = False
-                    
-                    # Start a new hand
-                    game.start_new_hand()
-                    
-                    # Small delay to show spinner
-                    time.sleep(0.5)
-                
-                # Rerun to update UI with new hand
+            if game.human_player and game.human_player.chips <= 0:
+                st.info("You are out of chips. End the game to start over.")
+            elif st.button("Next Hand", type="primary", key="next_hand_button", use_container_width=True):
+                st.session_state.winner = None
+                st.session_state.payouts = {}
+                game.start_new_hand()
                 st.rerun()
         
         st.markdown("</div>", unsafe_allow_html=True)

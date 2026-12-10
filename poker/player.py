@@ -6,7 +6,9 @@ class Player:
         self.chips = chips
         self.hand = []
         self.is_active = True
-        self.current_bet = 0
+        self.current_bet = 0   # chips put in during the current betting round
+        self.total_bet = 0     # chips put in over the whole hand (for side pots)
+        self.has_acted = False  # acted since the last bet/raise this round
         self.is_all_in = False
         self.last_action = None
         self.folded = False
@@ -28,6 +30,8 @@ class Player:
         self.hand = []
         self.is_active = True
         self.current_bet = 0
+        self.total_bet = 0
+        self.has_acted = False
         self.is_all_in = False
         self.last_action = None
         self.folded = False
@@ -39,13 +43,14 @@ class Player:
         self.hand.extend(cards)
     
     def place_bet(self, amount):
-        """Place a bet of a specific amount"""
-        if amount > self.chips:
-            amount = self.chips
-            self.is_all_in = True
-            
+        """Move up to `amount` chips from the stack into the pot.
+        Returns the amount actually placed (capped at the stack)."""
+        amount = max(0, min(amount, self.chips))
         self.chips -= amount
         self.current_bet += amount
+        self.total_bet += amount
+        if self.chips == 0 and self.total_bet > 0:
+            self.is_all_in = True
         return amount
     
     def fold(self):
@@ -66,15 +71,15 @@ class Player:
         return bet_amount
     
     def raise_bet(self, raise_amount):
-        """Raise the bet"""
+        """Raise: put `raise_amount` more chips in (call plus the raise)."""
         bet_amount = self.place_bet(raise_amount)
-        self.last_action = f"Raise ${bet_amount}"
+        self.last_action = f"Raise to ${self.current_bet}"
         return bet_amount
     
     def all_in(self):
         """Go all-in"""
         bet_amount = self.place_bet(self.chips)
-        self.last_action = f"All-In ${bet_amount}"
+        self.last_action = f"All-In ${self.current_bet}"
         return bet_amount
     
     def collect_winnings(self, amount):

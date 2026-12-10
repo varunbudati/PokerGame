@@ -1,3 +1,4 @@
+import itertools
 import random
 
 class Card:
@@ -72,11 +73,60 @@ class Hand:
     def __str__(self):
         return ", ".join(str(card) for card in self.cards)
 
+def _straight_high(rank_values):
+    """Return the high card (rank_value) of the best straight in a set of
+    rank values, or None. The ace plays low in A-2-3-4-5 (5-high)."""
+    present = set(rank_values)
+    if 12 in present:
+        present.add(-1)  # ace as the low card
+    for high in range(12, 2, -1):
+        if all(r in present for r in range(high - 4, high + 1)):
+            return high
+    return None
+
+
+def _score_five(cards):
+    """Score exactly five cards as (hand_rank, [tie_breakers])."""
+    ranks = sorted((c.rank_value for c in cards), reverse=True)
+    is_flush = len({c.suit for c in cards}) == 1
+    straight_high = _straight_high(ranks) if len(set(ranks)) == 5 else None
+
+    if straight_high is not None and is_flush:
+        if straight_high == 12:
+            return (9, [])
+        return (8, [straight_high])
+
+    counts = {}
+    for r in ranks:
+        counts[r] = counts.get(r, 0) + 1
+    # Group by (count, rank), biggest group first, then highest rank
+    groups = sorted(counts.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)
+    shape = [c for _, c in groups]
+
+    if shape == [4, 1]:
+        return (7, [groups[0][0], groups[1][0]])
+    if shape == [3, 2]:
+        return (6, [groups[0][0], groups[1][0]])
+    if is_flush:
+        return (5, ranks)
+    if straight_high is not None:
+        return (4, [straight_high])
+    if shape == [3, 1, 1]:
+        return (3, [g[0] for g in groups])
+    if shape == [2, 2, 1]:
+        return (2, [g[0] for g in groups])
+    if shape == [2, 1, 1, 1]:
+        return (1, [g[0] for g in groups])
+    return (0, ranks)
+
+
 def evaluate_hand(cards):
     """
-    Evaluate a poker hand and return its rank.
-    Returns a tuple of (hand_rank_value, [tie_breaker_values])
-    where hand_rank_value is:
+    Evaluate the best five-card poker hand that can be made from the given
+    cards (5 to 7 in normal play).
+
+    Returns a tuple of (hand_rank_value, [tie_breaker_values]) that compares
+    correctly with ordinary tuple comparison, where hand_rank_value is:
     9: Royal Flush
     8: Straight Flush
     7: Four of a Kind
@@ -87,104 +137,19 @@ def evaluate_hand(cards):
     2: Two Pair
     1: One Pair
     0: High Card
+
+    Straights report their high card (5 for the wheel A-2-3-4-5).
     """
     if not cards:
         return (0, [0])  # Safety check - return high card with 0 value
-        
+
     if len(cards) < 5:
         # Not enough cards, use what we have to evaluate high card
         ranks = [card.rank_value for card in cards]
         return (0, sorted(ranks, reverse=True)[:5])
-    
-    # Convert to simple representation for evaluation
-    ranks = [card.rank_value for card in cards]
-    suits = [card.suit for card in cards]
-    
-    # Count frequencies of each rank
-    rank_counts = {}
-    for rank in ranks:
-        if rank in rank_counts:
-            rank_counts[rank] += 1
-        else:
-            rank_counts[rank] = 1
-    
-    # Check for flush (all same suit)
-    is_flush = False
-    for suit in set(suits):
-        if suits.count(suit) >= 5:
-            is_flush = True
-            break
-    
-    # Check for straight (5 consecutive ranks)
-    sorted_ranks = sorted(set(ranks))
-    is_straight = False
-    
-    # Check normal straight
-    if len(sorted_ranks) >= 5:
-        for i in range(len(sorted_ranks) - 4):
-            if sorted_ranks[i:i+5] == list(range(sorted_ranks[i], sorted_ranks[i]+5)):
-                is_straight = True
-                straight_high = sorted_ranks[i+4]
-                break
-    
-    # Check A-5 straight (Ace counts as 1)
-    if 12 in ranks and all(r in ranks for r in [0, 1, 2, 3]):
-        is_straight = True
-        straight_high = 3  # 5 high straight
-    
-    # Determine hand rank
-    if is_straight and is_flush:
-        # Check for royal flush (10-A of same suit)
-        royal_ranks = [8, 9, 10, 11, 12]  # 10, J, Q, K, A
-        is_royal = all(r in ranks for r in royal_ranks)
-        
-        if is_royal:
-            return (9, [])  # Royal Flush
-        else:
-            return (8, [straight_high])  # Straight Flush
-            
-    # Four of a Kind
-    if 4 in rank_counts.values():
-        four_rank = [r for r, c in rank_counts.items() if c == 4][0]
-        kickers = [r for r in ranks if r != four_rank]
-        kicker = max(kickers)
-        return (7, [four_rank, kicker])
-    
-    # Full House
-    if 3 in rank_counts.values() and 2 in rank_counts.values():
-        three_rank = [r for r, c in rank_counts.items() if c == 3][0]
-        pair_rank = [r for r, c in rank_counts.items() if c == 2][0]
-        return (6, [three_rank, pair_rank])
-    
-    # Flush
-    if is_flush:
-        return (5, sorted(ranks, reverse=True)[:5])
-    
-    # Straight
-    if is_straight:
-        return (4, [straight_high])
-    
-    # Three of a Kind
-    if 3 in rank_counts.values():
-        three_rank = [r for r, c in rank_counts.items() if c == 3][0]
-        kickers = sorted([r for r in ranks if r != three_rank], reverse=True)
-        return (3, [three_rank] + kickers[:2])
-    
-    # Two Pair
-    pairs = [r for r, c in rank_counts.items() if c == 2]
-    if len(pairs) >= 2:
-        pairs.sort(reverse=True)
-        kickers = [r for r in ranks if r not in pairs]
-        return (2, pairs[:2] + [max(kickers)])
-    
-    # One Pair
-    if 2 in rank_counts.values():
-        pair_rank = [r for r, c in rank_counts.items() if c == 2][0]
-        kickers = sorted([r for r in ranks if r != pair_rank], reverse=True)
-        return (1, [pair_rank] + kickers[:3])
-    
-    # High Card
-    return (0, sorted(ranks, reverse=True)[:5])
+
+    return max(_score_five(combo) for combo in itertools.combinations(cards, 5))
+
 
 def rank_to_string(rank_tuple):
     """Convert a hand rank tuple to a human-readable string"""
