@@ -1,15 +1,9 @@
-import random
-import time
 import logging
-from typing import List, Optional, Dict, Tuple, Any
-from enum import Enum, auto
 
 from .cards import Deck, evaluate_hand, rank_to_string
-from .player import Player
-from .ai import AIPlayer
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
 
 class GameState:
     """Represents the current state of a poker game"""
@@ -19,6 +13,7 @@ class GameState:
     RIVER = "River"
     SHOWDOWN = "Showdown"
 
+
 class GameAction:
     """Possible player actions"""
     FOLD = "fold"
@@ -27,10 +22,16 @@ class GameAction:
     RAISE = "raise"
     ALL_IN = "all_in"
 
+
 class PokerGame:
-    """Represents a Texas Hold'em poker game"""
-    
-    def __init__(self, players):
+    """A Texas Hold'em hand loop: blinds, betting rounds, showdown and side pots.
+
+    Raise semantics: a RAISE action's `amount` is "raise by". The player first
+    matches the current bet and then adds `amount` on top, so the new bet is
+    `current_bet + amount`. `minimum_raise` is the smallest allowed `amount`.
+    """
+
+    def __init__(self, players, small_blind=5, big_blind=10):
         self.players = players
         self.human_player = next((p for p in players if p.name == "You"), None)
         self.deck = Deck()
@@ -40,524 +41,398 @@ class PokerGame:
         self.current_player_index = 0
         self.current_player = None
         self.current_bet = 0
-        self.minimum_raise = 10  # Minimum raise amount
-        self.small_blind = 5
-        self.big_blind = 10
+        self.small_blind = small_blind
+        self.big_blind = big_blind
+        self.minimum_raise = big_blind  # Smallest legal "raise by" amount
         self.dealer_index = 0
         self.active_players = []
         self.winning_hand_name = ""
-    
+        self.last_payouts = {}
+        self.game_over = False
+        self._settled = False
+        self._bb_index = None
+
+    # ------------------------------------------------------------------
+    # Hand setup
+    # ------------------------------------------------------------------
     def start_game(self):
         """Start a new poker game"""
         self.start_new_hand()
-    
+
     def start_new_hand(self):
         """Start a new hand"""
-        # Reset game state
         self.deck = Deck()
         self.deck.shuffle()
         self.community_cards = []
         self.pot = 0
         self.current_bet = 0
-        
-        # Reset player state
+        self.minimum_raise = self.big_blind
+        self.winning_hand_name = ""
+        self.last_payouts = {}
+        self._settled = False
+
         for player in self.players:
             player.reset_for_hand()
-        
-        # Set dealer position (rotate)
+            if player.chips <= 0:
+                # Busted players sit out
+                player.folded = True
+                player.is_active = False
+                player.last_action = "Out"
+
+        funded = [p for p in self.players if not p.folded]
+        self.update_active_players()
+        if len(funded) < 2:
+            self.game_over = True
+            self.current_state = GameState.SHOWDOWN
+            self.current_player = None
+            return self.get_game_state()
+        self.game_over = False
+
         self.dealer_index = (self.dealer_index + 1) % len(self.players)
-        
-        # Post blinds
         self.post_blinds()
-        
-        # Deal hole cards
         self.deal_hole_cards()
-        
-        # Set initial game state
         self.current_state = GameState.PRE_FLOP
-        
-        # Set first player to act (after big blind)
-        self.active_players = [p for p in self.players if p.is_active and not p.folded]
-        self.current_player_index = (self.dealer_index + 3) % len(self.players)
-        self.current_player_index %= len(self.active_players)
-        self.current_player = self.active_players[self.current_player_index]
-        
+
+        # First to act is the next player after the big blind
+        self.current_player = self._next_to_act(self._bb_index)
+        self._sync_player_index()
+        if self.current_player is None or self.is_round_complete():
+            self._advance_streets()
         return self.get_game_state()
-    
+
+    def _next_seat(self, index, predicate):
+        """Index of the next seat after `index` whose player matches."""
+        n = len(self.players)
+        for step in range(1, n + 1):
+            j = (index + step) % n
+            if predicate(self.players[j]):
+                return j
+        return None
+
+    @staticmethod
+    def _can_act(player):
+        return not player.folded and not player.is_all_in and player.chips > 0
+
+    def _next_to_act(self, index):
+        seat = self._next_seat(index, self._can_act)
+        return self.players[seat] if seat is not None else None
+
+    def _sync_player_index(self):
+        if self.current_player in self.active_players:
+            self.current_player_index = self.active_players.index(self.current_player)
+
     def post_blinds(self):
-        """Post small and big blinds"""
-        # Small blind position
-        sb_index = (self.dealer_index + 1) % len(self.players)
+        """Post small and big blinds (heads-up: the dealer posts the small blind)"""
+        in_hand = lambda p: not p.folded
+        funded = [p for p in self.players if in_hand(p)]
+        dealer = self.dealer_index
+        if len(funded) == 2 and in_hand(self.players[dealer]):
+            sb_index = dealer
+        else:
+            sb_index = self._next_seat(dealer, in_hand)
+        bb_index = self._next_seat(sb_index, in_hand)
+        self._bb_index = bb_index
+
         sb_player = self.players[sb_index]
         sb_amount = sb_player.place_bet(self.small_blind)
         self.pot += sb_amount
         sb_player.last_action = f"Small Blind ${sb_amount}"
-        
-        # Big blind position
-        bb_index = (self.dealer_index + 2) % len(self.players)
+
         bb_player = self.players[bb_index]
         bb_amount = bb_player.place_bet(self.big_blind)
         self.pot += bb_amount
         bb_player.last_action = f"Big Blind ${bb_amount}"
-        
-        # Set current bet to big blind
-        self.current_bet = self.big_blind
+
+        self.current_bet = max(sb_player.current_bet, bb_player.current_bet)
         self.minimum_raise = self.big_blind
-    
+
     def deal_hole_cards(self):
-        """Deal two hole cards to each player"""
-        for _ in range(2):  # Two cards per player
+        """Deal two hole cards to each player still in the hand"""
+        for _ in range(2):
             for player in self.players:
-                card = self.deck.deal()
-                player.add_cards([card])
-    
+                if not player.folded:
+                    player.add_cards([self.deck.deal()])
+
     def deal_community_cards(self, count=1):
         """Deal community cards"""
         new_cards = self.deck.deal(count)
         if not isinstance(new_cards, list):
             new_cards = [new_cards]
         self.community_cards.extend(new_cards)
-    
+
     def get_community_cards(self):
         """Get the current community cards"""
         return self.community_cards
-    
+
     def get_game_state(self):
         """Get the current game state"""
         return {
             "current_state": self.current_state,
+            "betting_round": (self.current_state or "").lower(),
             "pot": self.pot,
             "current_bet": self.current_bet,
             "dealer_position": self.dealer_index,
             "active_players": len(self.active_players),
             "community_cards": self.community_cards,
             "player_cards": self.human_player.hand if self.human_player else [],
-            "min_raise": self.minimum_raise,  # Added for UI to know minimum raise
-            "hand_complete": self.is_hand_complete()  # Added to help UI know when hand is done
+            "min_raise": self.minimum_raise,
+            "hand_complete": self.is_hand_complete(),
         }
-    
+
+    # ------------------------------------------------------------------
+    # Actions
+    # ------------------------------------------------------------------
     def process_action(self, player, action, amount=0):
-        """Process a player action"""
-        logging.info(f"Player {player.name} performing action {action} with amount {amount}")
-        if player != self.current_player:
-            logging.warning(f"It is not {player.name}'s turn.")
+        """Apply a player action. Returns False if the action is not allowed."""
+        logger.info("Player %s action %s amount %s", player.name, action, amount)
+        if self.is_hand_complete() or player != self.current_player:
+            logger.warning("It is not %s's turn.", player.name)
             return False
-        
-        # Process based on action type    
+
         if action == GameAction.FOLD:
             player.fold()
-            logging.info(f"Player {player.name} folded.")
-        
+
         elif action == GameAction.CHECK:
             if self.current_bet > player.current_bet:
-                logging.warning(f"Player {player.name} cannot check.")
-                return False  # Can't check if there's a bet to call
+                logger.warning("Player %s cannot check.", player.name)
+                return False
             player.check()
-            logging.info(f"Player {player.name} checked.")
-        
+
         elif action == GameAction.CALL:
-            bet_amount = player.call(self.current_bet)
-            self.pot += bet_amount
-            logging.info(f"Player {player.name} called, betting {bet_amount}.")
-        
-        elif action == GameAction.RAISE:
-            # Ensure minimum raise
-            if amount < self.minimum_raise:
-                logging.warning(f"Raise amount {amount} is less than minimum raise {self.minimum_raise}.")
-                amount = self.minimum_raise
-                
-            # Calculate actual raise amount (includes matching current bet)
-            total_bet = self.current_bet + amount
-            
-            # Make sure player's total bet is at least that much
-            bet_amount = player.raise_bet(total_bet)
-            self.pot += bet_amount
-            self.current_bet = player.current_bet
-            self.minimum_raise = amount  # Set minimum raise for next raise
-            logging.info(f"Player {player.name} raised to {self.current_bet}.")
-        
-        elif action == GameAction.ALL_IN:
-            bet_amount = player.all_in()
-            self.pot += bet_amount
-            logging.info(f"Player {player.name} is all-in with {bet_amount}.")
-            
-            # Update current bet if this all-in is higher
-            if player.current_bet > self.current_bet:
-                self.current_bet = player.current_bet
-                # Since this is a raise, update minimum raise accordingly
-                self.minimum_raise = self.current_bet - player.current_bet
-            
-            # Check special situations after an all-in
-            self._check_all_in_situations(player)
-        
-        # Update active players list
-        self.update_active_players()
-        
-        # Check if we should move to the next player
-        if len(self.active_players) > 1:
-            if player in self.active_players:
-                # If the player is still active, move to the next player
-                self.move_to_next_player()
+            if self.current_bet <= player.current_bet:
+                player.check()  # nothing to call
             else:
-                # If current player is no longer active, select the next active player
-                self.current_player = next((p for p in self.active_players if not p.is_all_in), self.active_players[0])
-        
-            # Special case: If all remaining players except one are all-in,
-            # we need to complete all betting rounds at once
-            active_not_all_in = [p for p in self.active_players if not p.is_all_in and not p.folded]
-            if len(active_not_all_in) <= 1:
-                logging.info("Only one player not all-in, completing all betting rounds")
-                while self.current_state != GameState.SHOWDOWN:
-                    # Keep dealing community cards until showdown
-                    self.next_round()
-        
-        logging.info(f"Action processed. Current pot: {self.pot}, current bet: {self.current_bet}")
+                self.pot += player.call(self.current_bet)
+
+        elif action == GameAction.RAISE:
+            to_call = max(0, self.current_bet - player.current_bet)
+            raise_by = max(int(amount), self.minimum_raise)
+            if to_call + raise_by >= player.chips:
+                # Can't afford the raise (or it takes the whole stack)
+                return self._all_in(player)
+            self.pot += player.raise_bet(to_call + raise_by)
+            self.current_bet = player.current_bet
+            self.minimum_raise = raise_by
+            self._reopen_action(player)
+
+        elif action == GameAction.ALL_IN:
+            if not self._all_in(player):
+                return False
+            return True
+
+        else:
+            logger.warning("Unknown action %s", action)
+            return False
+
+        player.has_acted = True
+        self._after_action()
         return True
-    
-    def _check_all_in_situations(self, all_in_player):
-        """Check if the all-in action should trigger automatic progression"""
-        # If only one player is not all-in or folded, complete all betting rounds
-        active_not_all_in = [p for p in self.active_players if not p.is_all_in and not p.folded]
-        
-        if len(active_not_all_in) <= 1:
-            logging.info("Only one player not all-in, automatically dealing remaining cards")
-            # If we need to move through remaining betting rounds
-            if self.current_state != GameState.SHOWDOWN:
-                # Create a copy of the active players for later restoration
-                original_active_players = list(self.active_players)
-                
-                # Deal any remaining community cards
-                while self.current_state != GameState.SHOWDOWN:
-                    self.next_round()
-                
-                # Restore the active players 
-                self.active_players = original_active_players
-                
-                # Mark this as an automatic showdown
-                self.auto_showdown = True
+
+    def _all_in(self, player):
+        """Push the player's whole stack in, treating it as a raise if it is one."""
+        if player.chips <= 0:
+            return False
+        self.pot += player.all_in()
+        if player.current_bet > self.current_bet:
+            raise_size = player.current_bet - self.current_bet
+            self.current_bet = player.current_bet
+            if raise_size >= self.minimum_raise:
+                # A full raise reopens the action; a short all-in does not
+                self.minimum_raise = raise_size
+                self._reopen_action(player)
+        player.has_acted = True
+        self._after_action()
+        return True
+
+    def _reopen_action(self, raiser):
+        for other in self.players:
+            if other is not raiser:
+                other.has_acted = False
+
+    def _after_action(self):
+        """Move play along once an action has been applied."""
+        self.update_active_players()
+        if len(self.active_players) <= 1:
+            self.current_player = None
+            return
+        if self.is_round_complete():
+            self._advance_streets()
+        else:
+            self.move_to_next_player()
+            self._sync_player_index()
+
+    def _advance_streets(self):
+        """Deal the next street, and keep going while nobody can bet."""
+        self.update_active_players()
+        while self.current_state != GameState.SHOWDOWN and len(self.active_players) > 1:
+            self.next_round()
+            if self.current_state == GameState.SHOWDOWN or not self.is_round_complete():
+                break
 
     def move_to_next_player(self):
-        """Move to the next active player"""
-        if not self.active_players:
+        """Move to the next player who can still act"""
+        if self.current_player is None:
             return
-            
-        start_idx = self.active_players.index(self.current_player)
-        current_idx = start_idx
-        
-        while True:
-            current_idx = (current_idx + 1) % len(self.active_players)
-            next_player = self.active_players[current_idx]
-            
-            # Skip players who are all-in
-            if next_player.is_all_in:
-                if current_idx == start_idx:  # We've gone full circle
-                    break
-                continue
-                
-            self.current_player = next_player
-            break
-    
+        seat = self.players.index(self.current_player)
+        self.current_player = self._next_to_act(seat)
+
     def is_round_complete(self):
-        """Check if the current betting round is complete"""
-        # Round is complete when:
-        # 1. All active players have equal bets
-        # 2. Or only one player is active (rest have folded)
-        # 3. Or all active players are all-in
-        
-        if len(self.active_players) <= 1:
-            logging.info("Round complete: only one active player")
+        """A betting round is over once every player who can still act has
+        acted since the last bet or raise and has matched the current bet."""
+        live = [p for p in self.players if not p.folded]
+        if len(live) <= 1:
             return True
-            
-        active_not_all_in = [p for p in self.active_players if not p.is_all_in]
-        if not active_not_all_in:
-            logging.info("Round complete: all active players are all-in")
+        able = [p for p in live if self._can_act(p)]
+        if not able:
             return True
-            
-        # Special case: Only one player left who isn't all-in
-        if len(active_not_all_in) == 1 and all(p.current_bet >= self.current_bet or p.is_all_in for p in self.active_players):
-            logging.info("Round complete: only one player not all-in, and all bets are matched")
-            return True
-            
-        # Normal case: Check if all active players have matched the current bet
-        all_matched = all(p.current_bet == self.current_bet or p.is_all_in for p in self.active_players)
-        if all_matched:
-            logging.info("Round complete: all active players have matched the current bet or are all-in")
-        return all_matched
-    
+        if len(able) == 1 and able[0].current_bet >= self.current_bet:
+            return True  # everyone else is all-in; nobody left to bet against
+        return all(p.has_acted and p.current_bet == self.current_bet for p in able)
+
     def next_round(self):
         """Move to the next betting round"""
-        logging.info(f"Moving from {self.current_state} to next round")
-        
         if self.current_state == GameState.PRE_FLOP:
             self.current_state = GameState.FLOP
-            # Deal the flop (3 cards)
             self.deal_community_cards(3)
-            logging.info("Dealt flop: " + ", ".join(str(card) for card in self.community_cards[-3:]))
-        
         elif self.current_state == GameState.FLOP:
             self.current_state = GameState.TURN
-            # Deal the turn (1 card)
             self.deal_community_cards(1)
-            logging.info(f"Dealt turn: {self.community_cards[-1]}")
-        
         elif self.current_state == GameState.TURN:
             self.current_state = GameState.RIVER
-            # Deal the river (1 card)
             self.deal_community_cards(1)
-            logging.info(f"Dealt river: {self.community_cards[-1]}")
-        
         elif self.current_state == GameState.RIVER:
-            # After the river, move to showdown
             self.current_state = GameState.SHOWDOWN
             self.showdown()
-            logging.info("Moving to showdown")
-        
+
         # Reset betting for the new round
         self.current_bet = 0
-        for player in self.active_players:
+        self.minimum_raise = self.big_blind
+        for player in self.players:
             player.current_bet = 0
-        
-        # Reset first player to act - start with player after dealer
-        if self.active_players:
-            # Find the first active player after the dealer
-            start_idx = (self.dealer_index + 1) % len(self.players)
-            for i in range(len(self.players)):
-                player_idx = (start_idx + i) % len(self.players)
-                if self.players[player_idx] in self.active_players:
-                    # Get the index in active_players list
-                    self.current_player_index = self.active_players.index(self.players[player_idx])
-                    self.current_player = self.active_players[self.current_player_index]
-                    break
-            
-        logging.info(f"Current state is now: {self.current_state}")
-        return self.current_state
-    
-    def is_hand_complete(self):
-        """Check if the current hand is complete"""
-        # Hand is complete when:
-        # 1. Only one active player remains, or
-        # 2. We've reached showdown
-        hand_complete = len(self.active_players) <= 1 or self.current_state == GameState.SHOWDOWN
-        logging.info(f"Hand complete check: {hand_complete}, active players: {len(self.active_players)}, state: {self.current_state}")
-        return hand_complete
-    
-    def showdown(self):
-        """Handle the showdown phase"""
-        logging.info("Entering showdown phase")
-        # All remaining players reveal their cards
-        for player in self.active_players:
-            player.reveal_cards()
-            logging.info(f"Player {player.name} reveals: {', '.join(str(card) for card in player.hand)}")
-        
-        # Hand is complete, will be evaluated by determine_winner
-        self.hand_complete = True
-    
-    def determine_winners(self):
-        """
-        Returns a list of winner(s) with their hand rankings. If multiple players tie for the best hand,
-        they are all returned.
-        """
-        logging.info("Determining winners...")
-        
-        # If only one player remains, they are the winner (everyone else folded)
-        if len(self.active_players) == 1:
-            winner = self.active_players[0]
-            winner.hand_name = "Default Win (others folded)"
-            self.winning_hand_name = "Default Win (others folded)"
-            logging.info(f"Single player remaining: {winner.name} wins by default")
-            return [winner]
-        
-        # Gather non-folded players
-        active_players = [p for p in self.players if not p.folded and p.chips > 0]
-        if not active_players:
-            logging.info("No active players.")
-            return []
+            player.has_acted = False
 
-        best_score = None
-        winners = []
-        winning_hand_name = ""
-
-        # Evaluate each player's 5-card hand using self.community_cards
-        for player in active_players:
-            # Make sure player's cards are revealed at showdown
-            player.reveal_cards()
-            
-            # Combine hole cards with community cards
-            all_cards = player.hand + self.community_cards
-            
-            # Evaluate the best 5-card hand
-            try:
-                hand_value = evaluate_hand(all_cards)
-                hand_name = rank_to_string(hand_value)
-            except Exception as e:
-                logging.error(f"Error evaluating hand for {player.name}: {e}")
-                logging.error(f"Cards: {[str(c) for c in all_cards]}")
-                continue  # Skip this player if there's an error
-            
-            logging.info(f"Player {player.name} hand value: {hand_value}, hand name: {hand_name}")
-            
-            # Store the hand name with the player object
-            player.hand_name = hand_name
-            
-            # Compare with current best hand
-            if best_score is None or hand_value > best_score:
-                best_score = hand_value
-                winners = [player]
-                winning_hand_name = hand_name
-            elif hand_value == best_score:
-                winners.append(player)
-
-        if winners:
-            winner_names = ", ".join([winner.name for winner in winners])
-            logging.info(f"Winners: {winner_names} with {winning_hand_name}")
+        if self.current_state == GameState.SHOWDOWN:
+            self.current_player = None
         else:
-            # Fallback: if we couldn't determine a winner but have active players, pick the first active player
-            if active_players:
-                winners = [active_players[0]]
-                winning_hand_name = "Default Win"
-                logging.info(f"No hand evaluation winners, defaulting to: {active_players[0].name}")
-        
-        # Store the winning hand name in a class attribute
-        self.winning_hand_name = winning_hand_name
+            self.current_player = self._next_to_act(self.dealer_index)
+            self._sync_player_index()
+        return self.current_state
+
+    def is_hand_complete(self):
+        """The hand is over at showdown or when one player is left"""
+        return self.current_state == GameState.SHOWDOWN or (
+            self.current_state is not None and len(self.active_players) <= 1
+        )
+
+    def showdown(self):
+        """Reveal the hands of everyone still in"""
+        for player in self.players:
+            if not player.folded:
+                player.reveal_cards()
+
+    # ------------------------------------------------------------------
+    # Winners and pots
+    # ------------------------------------------------------------------
+    def _score_players(self, players):
+        scores = {}
+        for player in players:
+            score = evaluate_hand(player.hand + self.community_cards)
+            player.hand_name = rank_to_string(score)
+            scores[player] = score
+        return scores
+
+    def determine_winners(self):
+        """Players holding the best hand among everyone who has not folded
+        (all-in players included). Ties return several players."""
+        self.update_active_players()
+        live = list(self.active_players)
+        if not live:
+            return []
+        if len(live) == 1:
+            winner = live[0]
+            winner.hand_name = "Default Win (others folded)"
+            self.winning_hand_name = winner.hand_name
+            return [winner]
+
+        for player in live:
+            player.reveal_cards()
+        scores = self._score_players(live)
+        best = max(scores.values())
+        winners = [p for p in live if scores[p] == best]
+        self.winning_hand_name = winners[0].hand_name
         return winners
 
+    def calculate_side_pots(self):
+        """Split the pot into layers by contribution.
+
+        Returns a list of (amount, eligible_players). Each layer holds what
+        every player (folded or not) put in up to that level; only players who
+        did not fold and covered the level can win it.
+        """
+        levels = sorted({p.total_bet for p in self.players if p.total_bet > 0})
+        pots = []
+        previous = 0
+        carry = 0
+        for level in levels:
+            amount = sum(min(p.total_bet, level) - min(p.total_bet, previous)
+                         for p in self.players) + carry
+            eligible = [p for p in self.players
+                        if not p.folded and p.total_bet >= level]
+            previous = level
+            if not eligible:
+                carry = amount  # only folded players reached this level
+                continue
+            carry = 0
+            pots.append((amount, eligible))
+        if carry and pots:
+            amount, eligible = pots[-1]
+            pots[-1] = (amount + carry, eligible)
+        return pots
+
+    def _split_order(self, players):
+        """Order players clockwise starting left of the dealer (odd chips go first)."""
+        n = len(self.players)
+        return sorted(players, key=lambda p: (self.players.index(p) - self.dealer_index - 1) % n)
+
     def finalize_hand(self):
-        """
-        Splits the pot among all winners returned by determine_winners().
-        Enhanced to handle side pots and all-in situations.
-        """
-        logging.info("Finalizing hand...")
-        winners = self.determine_winners()
-        if not winners:
-            logging.warning("No winners to finalize - this should not happen!")
-            return
+        """Award every pot (main and side) and return {player: chips won}."""
+        if self._settled:
+            return self.last_payouts
+        self.update_active_players()
+        live = list(self.active_players)
+        if not live:
+            return {}
+        self._settled = True
 
-        # Special handling for all-in situations with side pots
-        side_pots = self._calculate_side_pots()
-        
-        if side_pots:
-            logging.info(f"Calculating split with side pots: {side_pots}")
-            self._distribute_side_pots(side_pots, winners)
-        else:
-            # Regular pot splitting for non-all-in situations
-            split_amount = self.pot // len(winners)
-            logging.info(f"Splitting pot of {self.pot} among {len(winners)} winners, each receiving {split_amount}")
-            
-            for winner in winners:
-                winner.collect_winnings(split_amount)
-                logging.info(f"Player {winner.name} collected {split_amount} with {winner.hand_name}")
-            
-            # Handle any remainder
-            remainder = self.pot % len(winners)
-            if remainder > 0:
-                winners[0].collect_winnings(remainder)
-                logging.info(f"Player {winners[0].name} collected remainder of {remainder}")
-        
-        # Reset the pot
-        self.pot = 0
-        self.hand_complete = True
-        logging.info("Hand finalized.")
-
-    def _calculate_side_pots(self):
-        """
-        Calculate side pots for all-in situations.
-        Returns a list of (pot_amount, eligible_players) tuples.
-        """
-        if not any(p.is_all_in for p in self.active_players):
-            return []  # No all-in players, no side pots
-            
-        # Sort players by their stake amount
-        players_by_stake = sorted(
-            [p for p in self.active_players if not p.folded],
-            key=lambda player: player.stake
-        )
-        
-        if not players_by_stake:
-            return []
-            
-        side_pots = []
-        prev_stake = 0
-        
-        # Calculate each side pot
-        for i, current_player in enumerate(players_by_stake):
-            if current_player.is_all_in:
-                current_stake = current_player.stake
-                # Calculate pot size for this stake level
-                pot_size = 0
-                for player in self.active_players:
-                    contribution = min(current_stake, player.stake) - prev_stake
-                    if contribution > 0:
-                        pot_size += contribution
-                
-                # Eligible players are those who contributed to this pot
-                eligible_players = [p for p in self.active_players 
-                                   if not p.folded and p.stake >= current_stake]
-                
-                side_pots.append((pot_size, eligible_players))
-                prev_stake = current_stake
-        
-        # If there's a main pot left (players who weren't all in)
-        if prev_stake < max(p.stake for p in self.active_players if not p.folded):
-            pot_size = 0
-            for player in self.active_players:
-                contribution = max(0, player.stake - prev_stake)
-                pot_size += contribution
-                
-            eligible_players = [p for p in self.active_players 
-                               if not p.folded and p.stake > prev_stake]
-            
-            side_pots.append((pot_size, eligible_players))
-        
-        return side_pots
-
-    def _distribute_side_pots(self, side_pots, all_winners):
-        """
-        Distribute side pots to eligible winners.
-        """
-        total_distributed = 0
-        
-        for pot_amount, eligible_players in side_pots:
-            # Find winners for this pot
-            pot_winners = [w for w in all_winners if w in eligible_players]
-            
-            if pot_winners:
-                split_amount = pot_amount // len(pot_winners)
-                remainder = pot_amount % len(pot_winners)
-                
-                for winner in pot_winners:
-                    winner.collect_winnings(split_amount)
-                    logging.info(f"Player {winner.name} collected {split_amount} from side pot with {winner.hand_name}")
-                    total_distributed += split_amount
-                
-                # Give remainder to first winner
-                if remainder > 0:
-                    pot_winners[0].collect_winnings(remainder)
-                    logging.info(f"Player {pot_winners[0].name} collected remainder of {remainder}")
-                    total_distributed += remainder
+        scores = self._score_players(live) if len(live) > 1 else {}
+        payouts = {}
+        for amount, eligible in self.calculate_side_pots():
+            if len(live) == 1 or len(eligible) == 1:
+                winners = eligible
             else:
-                # Edge case: no eligible winners for this pot
-                # This could happen if all eligible players folded
-                logging.warning(f"No eligible winners for side pot of {pot_amount}")
-        
-        if total_distributed != self.pot:
-            logging.warning(f"Distribution mismatch: {total_distributed} distributed from pot of {self.pot}")
+                best = max(scores[p] for p in eligible)
+                winners = [p for p in eligible if scores[p] == best]
+            winners = self._split_order(winners)
+            share, remainder = divmod(amount, len(winners))
+            for i, winner in enumerate(winners):
+                payouts[winner] = payouts.get(winner, 0) + share + (1 if i < remainder else 0)
 
-    def can_check(self):
-        """Check if the current player can check"""
-        return self.current_player.current_bet >= self.current_bet
-    
-    def can_call(self):
-        """Check if the current player can call"""
-        return self.current_bet > self.current_player.current_bet
-    
+        for player, won in payouts.items():
+            player.collect_winnings(won)
+        self.last_payouts = payouts
+        self.pot = 0
+        return payouts
+
+    # ------------------------------------------------------------------
+    # Helpers for the UI and AI
+    # ------------------------------------------------------------------
     def update_active_players(self):
         """Update the list of active players (not folded)"""
         self.active_players = [p for p in self.players if not p.folded]
-    
-    # Helper methods for action validation and state queries
+
     def get_call_amount(self, player):
         """Amount needed for player to call the current bet"""
-        return max(0, self.current_bet - player.current_bet)
+        return max(0, min(self.current_bet - player.current_bet, player.chips))
 
     def can_check(self, player):
         """Check if player can check (no bet to call)"""
@@ -568,48 +443,22 @@ class PokerGame:
         return (self.current_bet > player.current_bet) and (player.chips > 0)
 
     def can_raise(self, player):
-        """Check if player can raise"""
-        # Player needs enough chips to make at least minimum raise
-        call_amount = self.get_call_amount(player)
-        return player.chips >= call_amount + self.minimum_raise
+        """A player can raise if they have chips beyond the call"""
+        return player.chips > max(0, self.current_bet - player.current_bet)
 
     def process_round(self):
-        """Process the current round until completion"""
-        logging.info(f"Processing round: {self.current_state}")
-        
-        # Don't process if the hand is already complete
-        if self.is_hand_complete():
-            logging.info("Hand is already complete, not processing round")
-            return
-        
-        # Process AI actions until the round is complete or human player's turn
-        round_in_progress = True
-        while round_in_progress and len(self.active_players) > 1:
-            # If it's human player's turn, let the UI handle it
-            if self.current_player == self.human_player:
-                logging.info("Human player's turn, stopping round processing")
-                break
-            
-            # AI players take their actions
-            if hasattr(self.current_player, 'decide_action'):
-                logging.info(f"AI player {self.current_player.name} is deciding action")
-                action, amount = self.current_player.decide_action(self.get_game_state())
-                self.process_action(self.current_player, action, amount)
-                
-                # Check if round is complete after this action
-                if self.is_round_complete():
-                    logging.info("Round is complete after AI action")
-                    round_in_progress = False
-            else:
-                # Skip players without decide_action method
-                self.move_to_next_player()
-        
-        # If round complete but hand not over, move to next round
-        if self.is_round_complete() and not self.is_hand_complete():
-            logging.info("Round is complete, moving to next round")
-            self.next_round()
-            
-            # Process the new round if no human player is active
-            if not self.human_player or not self.human_player.is_active or self.human_player not in self.active_players:
-                logging.info("No active human player, continuing to process rounds")
-                self.process_round()
+        """Let AI players act until it is the human's turn or the hand ends."""
+        guard = 0
+        while (not self.is_hand_complete() and self.current_player is not None
+               and self.current_player != self.human_player and guard < 500):
+            guard += 1
+            player = self.current_player
+            if not hasattr(player, 'decide_action'):
+                self.process_action(player, GameAction.CHECK if self.can_check(player)
+                                    else GameAction.FOLD)
+                continue
+            action, amount = player.decide_action(self.get_game_state())
+            if not self.process_action(player, action, amount):
+                # Fall back to a safe action so the hand can never stall
+                fallback = GameAction.CHECK if self.can_check(player) else GameAction.FOLD
+                self.process_action(player, fallback)
